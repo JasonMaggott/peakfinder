@@ -5,17 +5,23 @@
 <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
 <title>Peak Finder</title>
 <style>
-  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,Helvetica,Arial,sans-serif;color:#fff}
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,Helvetica,Arial,sans-serif;color:#fff;-webkit-user-select:none;user-select:none}
   #cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
   #overlay{position:fixed;inset:0;pointer-events:none}
   .pin{position:absolute;transform:translate(-50%,-100%);text-align:center;white-space:nowrap;text-shadow:0 1px 3px #000}
-  .pin .dot{width:14px;height:14px;border-radius:50%;background:#ff4d3d;border:2px solid #fff;margin:4px auto 0}
-  .pin .box{background:rgba(0,0,0,.6);border-radius:8px;padding:4px 8px;font-size:13px;line-height:1.25}
-  .pin b{font-size:15px}
+  .pin .dot{width:12px;height:12px;border-radius:50%;background:#ff4d3d;border:2px solid #fff;margin:3px auto 0}
+  .pin .box{background:rgba(0,0,0,.6);border-radius:8px;padding:3px 7px;font-size:11px;line-height:1.2}
+  .pin b{font-size:13px}
+  .pin.locked .dot{background:#2ecc71;width:16px;height:16px}
   #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#10141c;z-index:10;text-align:center;padding:24px}
   #start button{font-size:20px;padding:16px 36px;border:0;border-radius:14px;background:#ff4d3d;color:#fff;margin-top:20px}
-  #status{position:fixed;left:0;right:0;top:0;padding:10px 12px;font-size:12px;background:rgba(0,0,0,.55);z-index:5;line-height:1.4}
-  #edge{position:fixed;bottom:0;left:0;right:0;padding:10px;font-size:13px;text-align:center;background:rgba(0,0,0,.55);z-index:5}
+  #status{position:fixed;left:0;right:0;top:0;padding:8px 12px;font-size:11px;background:rgba(0,0,0,.55);z-index:5;line-height:1.4}
+  #edge{position:fixed;bottom:0;left:0;right:0;padding:8px 10px 14px;font-size:12px;text-align:center;background:rgba(0,0,0,.55);z-index:5}
+  #cross{position:fixed;left:50%;top:50%;width:36px;height:36px;margin:-18px 0 0 -18px;border:2px solid rgba(255,255,255,.8);border-radius:50%;z-index:4;pointer-events:none}
+  #cross:after{content:'';position:absolute;left:50%;top:50%;width:4px;height:4px;margin:-2px;background:#fff;border-radius:50%}
+  #btns{position:fixed;right:10px;bottom:70px;z-index:6;display:flex;flex-direction:column;gap:10px}
+  #btns button{font-size:14px;padding:12px 14px;border:0;border-radius:12px;background:rgba(0,0,0,.65);color:#fff;border:1px solid rgba(255,255,255,.5)}
+  #sel{position:fixed;left:10px;right:10px;bottom:70px;z-index:6;display:none;background:rgba(0,0,0,.75);border-radius:12px;padding:10px 12px;font-size:13px;margin-right:130px}
 </style>
 </head>
 <body>
@@ -26,12 +32,23 @@
 </div>
 <video id="cam" autoplay playsinline muted></video>
 <div id="overlay"></div>
+<div id="cross"></div>
 <div id="status">Waiting to start...</div>
+<div id="sel"></div>
+<div id="btns">
+  <button id="lock">Lock on peak</button>
+  <button id="reset">Reset</button>
+</div>
 <div id="edge"></div>
 
 <script>
-// ---------- Built-in Garden Route peaks (coordinates from published sources) ----------
-// name, latitude, longitude, height in metres
+// ---------- Settings you can tweak ----------
+const MAX_KM = 20;        // only show peaks within this distance
+const MAX_SHOWN = 10;     // show at most this many pins (closest first)
+const FOV_H_DEFAULT = 55; // horizontal field of view, tweak if pins drift sideways as you pan
+const FOV_V = 42;         // vertical field of view
+
+// ---------- Built-in Garden Route peaks ----------
 const BASE_PEAKS = [
   {name:"George Peak",   lat:-33.9120, lon:22.4626, ele:1337},
   {name:"Vensterberg",   lat:-33.8955, lon:22.3876, ele:1287},
@@ -39,16 +56,16 @@ const BASE_PEAKS = [
 ];
 
 let onlinePeaks = [];
-let me = null;          // {lat, lon, alt}
-let heading = null;     // compass heading in degrees
-let pitch = 0;          // phone tilt in degrees
+let me = null;
+let heading = null;      // raw compass reading
+let pitch = 0;
 let fetchedFor = null;
+let offset = parseFloat(localStorage.getItem('pf_offset')||'0'); // compass correction in degrees
+let FOV_H = FOV_H_DEFAULT;
+let selected = null;     // the peak you tapped / locked on
+let lastNearestToCross = null;
 
-const FOV_H = 63;       // horizontal field of view of the back camera
-const FOV_V = 48;       // vertical field of view
-const MAX_KM = 60;
 const R = 6371000;
-
 const $ = id => document.getElementById(id);
 const rad = d => d*Math.PI/180, deg = r => r*180/Math.PI;
 
@@ -64,26 +81,25 @@ function bearing(a,b){
 }
 function angleDiff(a,b){ return ((a-b+540)%360)-180; }
 
-// All peaks = built-in ones + anything found online (no duplicates by name)
 function allPeaks(){
   const names = new Set(BASE_PEAKS.map(p=>p.name.toLowerCase()));
   return BASE_PEAKS.concat(onlinePeaks.filter(p=>!names.has(p.name.toLowerCase())));
 }
 
-// ---------- Load more peaks from OpenStreetMap (tries two servers) ----------
+// ---------- Load more peaks from OpenStreetMap ----------
 const SERVERS = ['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
 async function loadPeaks(){
   if(!me) return;
-  if(fetchedFor && distance(fetchedFor,me)<5000) return;
+  if(fetchedFor && distance(fetchedFor,me)<3000) return;
   fetchedFor = {lat:me.lat, lon:me.lon};
-  const q = `[out:json][timeout:25];node["natural"="peak"]["name"](around:${MAX_KM*1000},${me.lat},${me.lon});out;`;
+  const q = `[out:json][timeout:25];node["natural"="peak"]["name"](around:${(MAX_KM+10)*1000},${me.lat},${me.lon});out;`;
   for(const url of SERVERS){
     try{
       const r = await fetch(url,{method:'POST',body:'data='+encodeURIComponent(q)});
       const j = await r.json();
       onlinePeaks = j.elements.map(e=>({name:e.tags.name,lat:e.lat,lon:e.lon,ele:parseFloat(e.tags.ele)||null}));
       return;
-    }catch(err){ /* try next server */ }
+    }catch(err){}
   }
 }
 
@@ -96,6 +112,7 @@ function onOrientation(e){
   }
   if(e.beta!==null) pitch = e.beta-90;
 }
+function trueHeading(){ return (heading+offset+360)%360; }
 
 async function start(){
   try{
@@ -105,16 +122,13 @@ async function start(){
     }
     window.addEventListener('deviceorientation',onOrientation,true);
     window.addEventListener('deviceorientationabsolute',onOrientation,true);
-
     const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
     $('cam').srcObject = stream;
-
     navigator.geolocation.watchPosition(pos=>{
       me = {lat:pos.coords.latitude, lon:pos.coords.longitude, alt:pos.coords.altitude};
       loadPeaks();
     }, err=>{ $('status').textContent='Location error: '+err.message; },
     {enableHighAccuracy:true, maximumAge:2000});
-
     $('start').style.display='none';
     requestAnimationFrame(draw);
   }catch(err){
@@ -123,40 +137,76 @@ async function start(){
 }
 $('go').addEventListener('click',start);
 
+// ---------- Calibrate: point the circle at a known peak, tap Lock ----------
+// Step 1: tap "Lock on peak" while the circle sits on the real summit.
+// The app picks the nearest listed peak in that direction and corrects the compass.
+$('lock').addEventListener('click',()=>{
+  if(!me || heading===null) return;
+  const peaks = visiblePeaks();
+  if(!peaks.length) return;
+  // choose the peak whose bearing is closest to where the circle is pointing
+  let best=null;
+  for(const p of peaks){
+    const diff = Math.abs(angleDiff(p.b, trueHeading()));
+    if(!best || diff<best.diff) best={p,diff};
+  }
+  if(best && best.diff<45){
+    // shift compass so this peak sits exactly under the circle
+    offset = (offset + angleDiff(best.p.b, trueHeading()) + 360) % 360;
+    if(offset>180) offset-=360;
+    localStorage.setItem('pf_offset', String(offset));
+    selected = best.p;
+    showSel();
+  }
+});
+$('reset').addEventListener('click',()=>{
+  offset=0; localStorage.removeItem('pf_offset'); selected=null; $('sel').style.display='none';
+});
+
+// Tap a pin to select it (used later for route finding)
+function showSel(){
+  if(!selected){ $('sel').style.display='none'; return; }
+  $('sel').style.display='block';
+  $('sel').innerHTML='<b>'+selected.name+'</b><br>'+(selected.ele?Math.round(selected.ele)+' m':'height n/a')+' · '+(distance(me,selected)/1000).toFixed(1)+' km<br><small>Route finding coming soon</small>';
+}
+
+function visiblePeaks(){
+  if(!me) return [];
+  const out=[];
+  for(const p of allPeaks()){
+    const d = distance(me,p);
+    if(d<200 || d>MAX_KM*1000) continue;
+    out.push({...p,d,b:bearing(me,p)});
+  }
+  out.sort((a,b)=>a.d-b.d);
+  return out.slice(0,MAX_SHOWN);
+}
+
 // ---------- Draw the pins ----------
 const pinEls = new Map();
 function draw(){
   requestAnimationFrame(draw);
-  const peaks = allPeaks();
-
-  // Live debug readout so we can see what the phone is doing
   if(!me){ $('status').textContent='Finding your location...'; return; }
-  let line = 'GPS '+me.lat.toFixed(4)+', '+me.lon.toFixed(4)+' | Compass '+(heading===null?'none':Math.round(heading)+'°')+' | Tilt '+Math.round(pitch)+'° | Peaks '+peaks.length;
-  $('status').textContent = line;
-  if(heading===null) return;
+  const peaks = visiblePeaks();
+  const th = heading===null ? null : trueHeading();
+  $('status').textContent = 'GPS '+me.lat.toFixed(4)+', '+me.lon.toFixed(4)+' | Compass '+(th===null?'none':Math.round(th)+'°')+' (fix '+Math.round(offset)+'°) | Tilt '+Math.round(pitch)+'° | Showing '+peaks.length;
+  if(th===null) return;
 
   const W=innerWidth, H=innerHeight;
   const seen = new Set();
-  let nearest = null;
+  let nearest = peaks[0] ? {p:peaks[0], dx:angleDiff(peaks[0].b, th)} : null;
 
   for(const p of peaks){
-    const d = distance(me,p);
-    if(d<200 || d>MAX_KM*1000) continue;
-    const b = bearing(me,p);
-    const dx = angleDiff(b, heading);
-    if(!nearest || d<nearest.d) nearest = {p,d,b,dx};
+    const dx = angleDiff(p.b, th);
     if(Math.abs(dx)>FOV_H/2+5) continue;
-
     let elevAngle = 0;
-    if(p.ele!==null && me.alt!==null && !isNaN(me.alt)) elevAngle = deg(Math.atan2(p.ele-me.alt, d));
-    else if(p.ele!==null) elevAngle = deg(Math.atan2(p.ele-200, d));
+    const base = (me.alt!==null && !isNaN(me.alt)) ? me.alt : 200;
+    if(p.ele!==null) elevAngle = deg(Math.atan2(p.ele-base, p.d));
     const dy = elevAngle - pitch;
-
     const x = W/2 + (dx/FOV_H)*W;
     const y = H/2 - (dy/FOV_V)*H;
     const key = p.name+p.lat;
     seen.add(key);
-
     let el = pinEls.get(key);
     if(!el){
       el = document.createElement('div');
@@ -167,17 +217,19 @@ function draw(){
       $('overlay').appendChild(el);
       pinEls.set(key,el);
     }
-    el.querySelector('.d').textContent = (d/1000).toFixed(1)+' km';
+    el.classList.toggle('locked', selected && selected.name===p.name);
+    el.querySelector('.d').textContent = (p.d/1000).toFixed(1)+' km';
     el.style.left = x+'px';
     el.style.top  = y+'px';
     el.style.display='block';
   }
   for(const [k,el] of pinEls){ if(!seen.has(k)) el.style.display='none'; }
 
-  // Bottom bar: which way to turn to find the nearest peak
+  if(selected) showSel();
   if(nearest){
-    const t = Math.abs(nearest.dx)<5 ? 'ahead' : (nearest.dx>0 ? 'turn right '+Math.round(nearest.dx)+'°' : 'turn left '+Math.round(-nearest.dx)+'°');
-    $('edge').textContent = 'Nearest: '+nearest.p.name+' ('+(nearest.d/1000).toFixed(1)+' km, bearing '+Math.round(nearest.b)+'°) - '+t;
+    const dx = nearest.dx;
+    const t = Math.abs(dx)<5 ? 'ahead' : (dx>0 ? 'turn right '+Math.round(dx)+'°' : 'turn left '+Math.round(-dx)+'°');
+    $('edge').textContent = 'Nearest: '+nearest.p.name+' ('+(nearest.p.d/1000).toFixed(1)+' km) - '+t;
   } else {
     $('edge').textContent = 'No peaks within '+MAX_KM+' km';
   }
