@@ -1,0 +1,163 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Peak Finder</title>
+<style>
+  html,body{margin:0;height:100%;background:#000;overflow:hidden;font-family:-apple-system,Helvetica,Arial,sans-serif;color:#fff}
+  #cam{position:fixed;inset:0;width:100%;height:100%;object-fit:cover}
+  #overlay{position:fixed;inset:0;pointer-events:none}
+  .pin{position:absolute;transform:translate(-50%,-100%);text-align:center;white-space:nowrap;text-shadow:0 1px 3px #000}
+  .pin .dot{width:14px;height:14px;border-radius:50%;background:#ff4d3d;border:2px solid #fff;margin:4px auto 0}
+  .pin .box{background:rgba(0,0,0,.6);border-radius:8px;padding:4px 8px;font-size:13px;line-height:1.25}
+  .pin b{font-size:15px}
+  #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#10141c;z-index:10;text-align:center;padding:24px}
+  #start button{font-size:20px;padding:16px 36px;border:0;border-radius:14px;background:#ff4d3d;color:#fff;margin-top:20px}
+  #status{position:fixed;left:0;right:0;top:0;padding:10px 12px;font-size:12px;background:rgba(0,0,0,.5);z-index:5}
+</style>
+</head>
+<body>
+<div id="start">
+  <h1>Peak Finder</h1>
+  <div>Point your phone at a mountain.<br>You'll be asked for camera, location and motion access.</div>
+  <button id="go">Start</button>
+</div>
+<video id="cam" autoplay playsinline muted></video>
+<div id="overlay"></div>
+<div id="status">Waiting to start...</div>
+
+<script>
+// ---------- Backup peaks (used if the online lookup fails) ----------
+// name, latitude, longitude, height in metres. Please double check these.
+const BACKUP_PEAKS = [
+  {name:"Cradock Peak", lat:-33.9556, lon:22.3597, ele:1578},
+  {name:"George Peak",  lat:-33.9750, lon:22.3733, ele:1337},
+  {name:"Cradock's Berg", lat:-33.9556, lon:22.3597, ele:1578}
+];
+
+let peaks = [];
+let me = null;          // {lat, lon, alt}
+let heading = null;     // compass heading in degrees
+let pitch = 0;          // phone tilt up/down in degrees
+let fetchedFor = null;  // where we last fetched peaks
+
+const FOV_H = 63;       // approx horizontal field of view of the back camera
+const FOV_V = 48;       // approx vertical field of view
+const MAX_KM = 80;      // furthest peak to show
+const R = 6371000;
+
+const $ = id => document.getElementById(id);
+const rad = d => d*Math.PI/180, deg = r => r*180/Math.PI;
+
+function distance(a,b){
+  const dLat=rad(b.lat-a.lat), dLon=rad(b.lon-a.lon);
+  const x=Math.sin(dLat/2)**2+Math.cos(rad(a.lat))*Math.cos(rad(b.lat))*Math.sin(dLon/2)**2;
+  return 2*R*Math.asin(Math.sqrt(x));
+}
+function bearing(a,b){
+  const y=Math.sin(rad(b.lon-a.lon))*Math.cos(rad(b.lat));
+  const x=Math.cos(rad(a.lat))*Math.sin(rad(b.lat))-Math.sin(rad(a.lat))*Math.cos(rad(b.lat))*Math.cos(rad(b.lon-a.lon));
+  return (deg(Math.atan2(y,x))+360)%360;
+}
+function angleDiff(a,b){ return ((a-b+540)%360)-180; }
+
+// ---------- Load peaks from OpenStreetMap ----------
+async function loadPeaks(){
+  if(!me) return;
+  if(fetchedFor && distance(fetchedFor,me)<5000) return;
+  fetchedFor = {lat:me.lat, lon:me.lon};
+  $('status').textContent='Loading peaks around you...';
+  const q = `[out:json][timeout:25];node["natural"="peak"]["name"](around:${MAX_KM*1000},${me.lat},${me.lon});out;`;
+  try{
+    const r = await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:'data='+encodeURIComponent(q)});
+    const j = await r.json();
+    peaks = j.elements.map(e=>({name:e.tags.name,lat:e.lat,lon:e.lon,ele:parseFloat(e.tags.ele)||null}));
+    if(!peaks.length) peaks = BACKUP_PEAKS;
+  }catch(err){
+    peaks = BACKUP_PEAKS;
+  }
+  $('status').textContent='Found '+peaks.length+' peaks nearby';
+}
+
+// ---------- Sensors ----------
+function onOrientation(e){
+  // iPhone gives a true compass heading in webkitCompassHeading
+  if(e.webkitCompassHeading!==undefined && e.webkitCompassHeading!==null){
+    heading = e.webkitCompassHeading;
+  } else if(e.alpha!==null){
+    heading = (360-e.alpha)%360;
+  }
+  // beta is 90 when the phone is held upright
+  if(e.beta!==null) pitch = e.beta-90;
+}
+
+async function start(){
+  try{
+    if(typeof DeviceOrientationEvent!=='undefined' && typeof DeviceOrientationEvent.requestPermission==='function'){
+      const p = await DeviceOrientationEvent.requestPermission();
+      if(p!=='granted'){ alert('Motion access is needed for the compass.'); return; }
+    }
+    window.addEventListener('deviceorientation',onOrientation,true);
+
+    const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
+    $('cam').srcObject = stream;
+
+    navigator.geolocation.watchPosition(pos=>{
+      me = {lat:pos.coords.latitude, lon:pos.coords.longitude, alt:pos.coords.altitude};
+      loadPeaks();
+    }, err=>{ $('status').textContent='Location error: '+err.message; },
+    {enableHighAccuracy:true, maximumAge:2000});
+
+    $('start').style.display='none';
+    requestAnimationFrame(draw);
+  }catch(err){
+    alert('Could not start: '+err.message);
+  }
+}
+$('go').addEventListener('click',start);
+
+// ---------- Draw the pins ----------
+const pinEls = new Map();
+function draw(){
+  requestAnimationFrame(draw);
+  if(!me || heading===null) return;
+  const W=innerWidth, H=innerHeight;
+  const seen = new Set();
+
+  for(const p of peaks){
+    const d = distance(me,p);
+    if(d<300 || d>MAX_KM*1000) continue;
+    const dx = angleDiff(bearing(me,p), heading);
+    if(Math.abs(dx)>FOV_H/2+5) continue;
+
+    // vertical angle: peak height above you, minus phone tilt
+    let elevAngle = 0;
+    if(p.ele!==null && me.alt!==null) elevAngle = deg(Math.atan2(p.ele-me.alt, d));
+    const dy = elevAngle - pitch;
+
+    const x = W/2 + (dx/FOV_H)*W;
+    const y = H/2 - (dy/FOV_V)*H;
+    const key = p.name+p.lat;
+    seen.add(key);
+
+    let el = pinEls.get(key);
+    if(!el){
+      el = document.createElement('div');
+      el.className='pin';
+      el.innerHTML='<div class="box"><b></b><br><span class="h"></span> · <span class="d"></span></div><div class="dot"></div>';
+      el.querySelector('b').textContent = p.name;
+      el.querySelector('.h').textContent = p.ele? Math.round(p.ele)+' m' : 'height n/a';
+      $('overlay').appendChild(el);
+      pinEls.set(key,el);
+    }
+    el.querySelector('.d').textContent = (d/1000).toFixed(1)+' km';
+    el.style.left = x+'px';
+    el.style.top  = y+'px';
+    el.style.display='block';
+  }
+  for(const [k,el] of pinEls){ if(!seen.has(k)) el.style.display='none'; }
+}
+</script>
+</body>
+</html>
