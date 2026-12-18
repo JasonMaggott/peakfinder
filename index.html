@@ -14,7 +14,8 @@
   .pin b{font-size:15px}
   #start{position:fixed;inset:0;display:flex;flex-direction:column;align-items:center;justify-content:center;background:#10141c;z-index:10;text-align:center;padding:24px}
   #start button{font-size:20px;padding:16px 36px;border:0;border-radius:14px;background:#ff4d3d;color:#fff;margin-top:20px}
-  #status{position:fixed;left:0;right:0;top:0;padding:10px 12px;font-size:12px;background:rgba(0,0,0,.5);z-index:5}
+  #status{position:fixed;left:0;right:0;top:0;padding:10px 12px;font-size:12px;background:rgba(0,0,0,.55);z-index:5;line-height:1.4}
+  #edge{position:fixed;bottom:0;left:0;right:0;padding:10px;font-size:13px;text-align:center;background:rgba(0,0,0,.55);z-index:5}
 </style>
 </head>
 <body>
@@ -26,25 +27,26 @@
 <video id="cam" autoplay playsinline muted></video>
 <div id="overlay"></div>
 <div id="status">Waiting to start...</div>
+<div id="edge"></div>
 
 <script>
-// ---------- Backup peaks (used if the online lookup fails) ----------
-// name, latitude, longitude, height in metres. Please double check these.
-const BACKUP_PEAKS = [
-  {name:"Cradock Peak", lat:-33.9556, lon:22.3597, ele:1578},
-  {name:"George Peak",  lat:-33.9750, lon:22.3733, ele:1337},
-  {name:"Cradock's Berg", lat:-33.9556, lon:22.3597, ele:1578}
+// ---------- Built-in Garden Route peaks (coordinates from published sources) ----------
+// name, latitude, longitude, height in metres
+const BASE_PEAKS = [
+  {name:"George Peak",   lat:-33.9120, lon:22.4626, ele:1337},
+  {name:"Vensterberg",   lat:-33.8955, lon:22.3876, ele:1287},
+  {name:"Cradock Peak",  lat:-33.9556, lon:22.3597, ele:1578}
 ];
 
-let peaks = [];
+let onlinePeaks = [];
 let me = null;          // {lat, lon, alt}
 let heading = null;     // compass heading in degrees
-let pitch = 0;          // phone tilt up/down in degrees
-let fetchedFor = null;  // where we last fetched peaks
+let pitch = 0;          // phone tilt in degrees
+let fetchedFor = null;
 
-const FOV_H = 63;       // approx horizontal field of view of the back camera
-const FOV_V = 48;       // approx vertical field of view
-const MAX_KM = 80;      // furthest peak to show
+const FOV_H = 63;       // horizontal field of view of the back camera
+const FOV_V = 48;       // vertical field of view
+const MAX_KM = 60;
 const R = 6371000;
 
 const $ = id => document.getElementById(id);
@@ -62,33 +64,36 @@ function bearing(a,b){
 }
 function angleDiff(a,b){ return ((a-b+540)%360)-180; }
 
-// ---------- Load peaks from OpenStreetMap ----------
+// All peaks = built-in ones + anything found online (no duplicates by name)
+function allPeaks(){
+  const names = new Set(BASE_PEAKS.map(p=>p.name.toLowerCase()));
+  return BASE_PEAKS.concat(onlinePeaks.filter(p=>!names.has(p.name.toLowerCase())));
+}
+
+// ---------- Load more peaks from OpenStreetMap (tries two servers) ----------
+const SERVERS = ['https://overpass-api.de/api/interpreter','https://overpass.kumi.systems/api/interpreter'];
 async function loadPeaks(){
   if(!me) return;
   if(fetchedFor && distance(fetchedFor,me)<5000) return;
   fetchedFor = {lat:me.lat, lon:me.lon};
-  $('status').textContent='Loading peaks around you...';
   const q = `[out:json][timeout:25];node["natural"="peak"]["name"](around:${MAX_KM*1000},${me.lat},${me.lon});out;`;
-  try{
-    const r = await fetch('https://overpass-api.de/api/interpreter',{method:'POST',body:'data='+encodeURIComponent(q)});
-    const j = await r.json();
-    peaks = j.elements.map(e=>({name:e.tags.name,lat:e.lat,lon:e.lon,ele:parseFloat(e.tags.ele)||null}));
-    if(!peaks.length) peaks = BACKUP_PEAKS;
-  }catch(err){
-    peaks = BACKUP_PEAKS;
+  for(const url of SERVERS){
+    try{
+      const r = await fetch(url,{method:'POST',body:'data='+encodeURIComponent(q)});
+      const j = await r.json();
+      onlinePeaks = j.elements.map(e=>({name:e.tags.name,lat:e.lat,lon:e.lon,ele:parseFloat(e.tags.ele)||null}));
+      return;
+    }catch(err){ /* try next server */ }
   }
-  $('status').textContent='Found '+peaks.length+' peaks nearby';
 }
 
 // ---------- Sensors ----------
 function onOrientation(e){
-  // iPhone gives a true compass heading in webkitCompassHeading
   if(e.webkitCompassHeading!==undefined && e.webkitCompassHeading!==null){
     heading = e.webkitCompassHeading;
   } else if(e.alpha!==null){
     heading = (360-e.alpha)%360;
   }
-  // beta is 90 when the phone is held upright
   if(e.beta!==null) pitch = e.beta-90;
 }
 
@@ -99,6 +104,7 @@ async function start(){
       if(p!=='granted'){ alert('Motion access is needed for the compass.'); return; }
     }
     window.addEventListener('deviceorientation',onOrientation,true);
+    window.addEventListener('deviceorientationabsolute',onOrientation,true);
 
     const stream = await navigator.mediaDevices.getUserMedia({video:{facingMode:{ideal:'environment'}},audio:false});
     $('cam').srcObject = stream;
@@ -121,19 +127,29 @@ $('go').addEventListener('click',start);
 const pinEls = new Map();
 function draw(){
   requestAnimationFrame(draw);
-  if(!me || heading===null) return;
+  const peaks = allPeaks();
+
+  // Live debug readout so we can see what the phone is doing
+  if(!me){ $('status').textContent='Finding your location...'; return; }
+  let line = 'GPS '+me.lat.toFixed(4)+', '+me.lon.toFixed(4)+' | Compass '+(heading===null?'none':Math.round(heading)+'°')+' | Tilt '+Math.round(pitch)+'° | Peaks '+peaks.length;
+  $('status').textContent = line;
+  if(heading===null) return;
+
   const W=innerWidth, H=innerHeight;
   const seen = new Set();
+  let nearest = null;
 
   for(const p of peaks){
     const d = distance(me,p);
-    if(d<300 || d>MAX_KM*1000) continue;
-    const dx = angleDiff(bearing(me,p), heading);
+    if(d<200 || d>MAX_KM*1000) continue;
+    const b = bearing(me,p);
+    const dx = angleDiff(b, heading);
+    if(!nearest || d<nearest.d) nearest = {p,d,b,dx};
     if(Math.abs(dx)>FOV_H/2+5) continue;
 
-    // vertical angle: peak height above you, minus phone tilt
     let elevAngle = 0;
-    if(p.ele!==null && me.alt!==null) elevAngle = deg(Math.atan2(p.ele-me.alt, d));
+    if(p.ele!==null && me.alt!==null && !isNaN(me.alt)) elevAngle = deg(Math.atan2(p.ele-me.alt, d));
+    else if(p.ele!==null) elevAngle = deg(Math.atan2(p.ele-200, d));
     const dy = elevAngle - pitch;
 
     const x = W/2 + (dx/FOV_H)*W;
@@ -157,6 +173,14 @@ function draw(){
     el.style.display='block';
   }
   for(const [k,el] of pinEls){ if(!seen.has(k)) el.style.display='none'; }
+
+  // Bottom bar: which way to turn to find the nearest peak
+  if(nearest){
+    const t = Math.abs(nearest.dx)<5 ? 'ahead' : (nearest.dx>0 ? 'turn right '+Math.round(nearest.dx)+'°' : 'turn left '+Math.round(-nearest.dx)+'°');
+    $('edge').textContent = 'Nearest: '+nearest.p.name+' ('+(nearest.d/1000).toFixed(1)+' km, bearing '+Math.round(nearest.b)+'°) - '+t;
+  } else {
+    $('edge').textContent = 'No peaks within '+MAX_KM+' km';
+  }
 }
 </script>
 </body>
